@@ -10,6 +10,7 @@ import smtplib
 import ssl
 import socket
 import re
+import zipfile
 from difflib import SequenceMatcher
 from datetime import datetime
 from email import encoders
@@ -38,19 +39,11 @@ load_dotenv()
 
 SUPPORTED_SUFFIXES = [".pdf", ".docx", ".txt", ".png", ".jpg", ".jpeg", ".gif"]
 IGNORED_DIRECTORIES = {".venv", "__pycache__", ".idea", "node_modules", "venv"}
+UPLOADED_DOCUMENTS_DIR = Path("uploaded_documents")
 
 
 def parse_query_intent(query: str) -> Dict[str, any]:
-    """
-    Parse user query to determine intent and extract parameters.
-    
-    Returns:
-        Dictionary with:
-        - intent: 'email', 'search', 'summarize', 'query'
-        - email: extracted email address (if email intent)
-        - document_name: extracted document name (if search/email intent)
-        - original_query: original query string
-    """
+
     query_lower = query.lower().strip()
     result = {
         "intent": "query",  # default
@@ -182,8 +175,93 @@ def should_ignore_path(path: Path) -> bool:
     return any(part.lower() in IGNORED_DIRECTORIES for part in path.parts)
 
 
+def zip_folder(folder_path: str, output_zip_path: Path) -> Optional[str]:
+    """
+    Zip a folder and save it to the specified path.
+    
+    Args:
+        folder_path: Path to the folder to zip
+        output_zip_path: Path where the ZIP file should be saved
+    
+    Returns:
+        Path to the created ZIP file or None if zipping failed
+    """
+    try:
+        folder = Path(folder_path)
+        if not folder.exists() or not folder.is_dir():
+            return None
+        
+        # Ensure output directory exists
+        output_zip_path.parent.mkdir(parents=True, exist_ok=True)
+        
+        # Create ZIP file
+        with zipfile.ZipFile(output_zip_path, 'w', zipfile.ZIP_DEFLATED) as zipf:
+            for file_path in folder.rglob("*"):
+                if file_path.is_file() and not should_ignore_path(file_path):
+                    # Get relative path for archive
+                    arcname = file_path.relative_to(folder)
+                    zipf.write(file_path, arcname)
+        
+        return str(output_zip_path)
+    except Exception as e:
+        st.error(f"Error zipping folder: {str(e)}")
+        return None
+
+
+def extract_uploaded_zip(zip_file, extract_to: Path) -> Optional[str]:
+    """
+    Extract uploaded ZIP file to a directory and return the path.
+    
+    Args:
+        zip_file: Uploaded file object from Streamlit or path to ZIP file
+        extract_to: Directory to extract to
+    
+    Returns:
+        Path to extracted folder or None if extraction failed
+    """
+    try:
+        # Ensure upload directory exists
+        extract_to.mkdir(parents=True, exist_ok=True)
+        
+        # Handle both file path and file object
+        if isinstance(zip_file, (str, Path)):
+            zip_path = Path(zip_file)
+            zip_name = zip_path.stem
+        else:
+            # Streamlit UploadedFile object
+            zip_file.seek(0)
+            zip_name = Path(zip_file.name).stem if hasattr(zip_file, 'name') and zip_file.name else "uploaded_folder"
+        
+        # Create a unique folder name based on timestamp and filename
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        extract_folder = extract_to / f"{zip_name}_{timestamp}"
+        
+        # Extract ZIP file
+        if isinstance(zip_file, (str, Path)):
+            with zipfile.ZipFile(zip_file, 'r') as zip_ref:
+                zip_ref.extractall(extract_folder)
+        else:
+            with zipfile.ZipFile(zip_file, 'r') as zip_ref:
+                zip_ref.extractall(extract_folder)
+        
+        # Return the path to extracted folder
+        return str(extract_folder)
+    except Exception as e:
+        st.error(f"Error extracting ZIP file: {str(e)}")
+        return None
+
+
+def list_uploaded_folders() -> List[Path]:
+    """List all uploaded folders in the uploaded_documents directory."""
+    if not UPLOADED_DOCUMENTS_DIR.exists():
+        return []
+    
+    folders = [f for f in UPLOADED_DOCUMENTS_DIR.iterdir() if f.is_dir()]
+    return sorted(folders, key=lambda x: x.stat().st_mtime, reverse=True)
+
+
 def list_supported_files(folder_path: str) -> List[Path]:
-    """Return a sorted list of supported files within the folder."""
+    
     files: List[Path] = []
 
     if not folder_path or not folder_path.strip():
@@ -571,13 +649,131 @@ with mode_col1:
 st.markdown("---")
 
 # User Inputs
-# If a folder was selected via the native picker, apply it BEFORE creating the widget
+# If a folder was selected via the native picker or uploaded, apply it BEFORE creating the widget
 if "pending_folder_path" in st.session_state:
     try:
         st.session_state["folder_path_input"] = st.session_state["pending_folder_path"]
     except Exception:
         pass
-    del st.session_state["pending_folder_path"]
+
+# Folder Upload Section
+st.markdown("### 📤 Select & Upload Documents Folder")
+upload_info_col1, upload_info_col2 = st.columns([3, 1])
+with upload_info_col1:
+    st.info("💡 Select a folder to automatically zip it, download it, and load it into the app. The folder will be saved for future use even after deployment.")
+
+# Folder selection and zipping
+zip_col1, zip_col2 = st.columns([3, 1])
+with zip_col1:
+    selected_folder_path = st.text_input(
+        "📁 Folder Path",
+        value=st.session_state.get("selected_folder_path", ""),
+        placeholder="Select a folder using the button →",
+        help="Path to the folder you want to upload",
+        key="selected_folder_path",
+        disabled=True
+    )
+with zip_col2:
+    st.markdown("<br>", unsafe_allow_html=True)  # Spacing
+    if st.button("📂 Select Folder", key="select_folder_btn"):
+        chosen = browse_for_folder()
+        if chosen:
+            st.session_state["selected_folder_path"] = chosen
+            st.session_state["folder_to_zip"] = chosen
+            st.rerun()
+
+# Handle folder zipping and loading
+if "folder_to_zip" in st.session_state and st.session_state["folder_to_zip"]:
+    folder_to_zip = st.session_state["folder_to_zip"]
+    folder_path_obj = Path(folder_to_zip)
+    
+    if folder_path_obj.exists() and folder_path_obj.is_dir():
+        # Show folder info and process button
+        file_count = len(list_supported_files(folder_to_zip))
+        st.info(f"📂 Selected folder: **{folder_path_obj.name}** ({file_count} supported files found)")
+        
+        process_col1, process_col2 = st.columns([1, 1])
+        with process_col1:
+            if st.button("✅ Zip & Load Folder", type="primary", key="process_folder_btn"):
+                with st.spinner("Processing folder (zipping and extracting)..."):
+                    # Create ZIP file
+                    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+                    folder_name = folder_path_obj.name or "documents"
+                    zip_filename = f"{folder_name}_{timestamp}.zip"
+                    zip_path = UPLOADED_DOCUMENTS_DIR / "zips" / zip_filename
+                    
+                    # Zip the folder
+                    zipped_path = zip_folder(folder_to_zip, zip_path)
+                    
+                    if zipped_path and Path(zipped_path).exists():
+                        # Extract to uploaded_documents for app use
+                        extracted_path = extract_uploaded_zip(zipped_path, UPLOADED_DOCUMENTS_DIR)
+                        
+                        if extracted_path:
+                            # Set the folder path for use in the app
+                            st.session_state["pending_folder_path"] = extracted_path
+                            
+                            # Read ZIP file for download
+                            with open(zipped_path, 'rb') as f:
+                                zip_data = f.read()
+                            
+                            # Store in session state for download button
+                            st.session_state["zip_download_data"] = zip_data
+                            st.session_state["zip_download_filename"] = zip_filename
+                            st.session_state["folder_processed"] = True
+                            
+                            # Clean up
+                            del st.session_state["folder_to_zip"]
+                            st.success(f"✅ Folder processed! Extracted to: {extracted_path}")
+                            st.rerun()
+                        else:
+                            st.error("Failed to extract folder. Please try again.")
+                    else:
+                        st.error("Failed to create ZIP file. Please try again.")
+        with process_col2:
+            if st.button("❌ Cancel", key="cancel_folder_btn"):
+                del st.session_state["folder_to_zip"]
+                if "selected_folder_path" in st.session_state:
+                    del st.session_state["selected_folder_path"]
+                st.rerun()
+
+# Download button for zipped folder
+if "zip_download_data" in st.session_state and st.session_state.get("folder_processed", False):
+    st.download_button(
+        "💾 Download Zipped Folder",
+        data=st.session_state["zip_download_data"],
+        file_name=st.session_state["zip_download_filename"],
+        mime="application/zip",
+        key="download_zip_btn"
+    )
+    if st.button("🔄 Process Another Folder", key="process_another"):
+        # Clean up session state
+        if "zip_download_data" in st.session_state:
+            del st.session_state["zip_download_data"]
+        if "zip_download_filename" in st.session_state:
+            del st.session_state["zip_download_filename"]
+        if "folder_processed" in st.session_state:
+            del st.session_state["folder_processed"]
+        if "selected_folder_path" in st.session_state:
+            del st.session_state["selected_folder_path"]
+        st.rerun()
+
+# Show previously uploaded folders
+uploaded_folders = list_uploaded_folders()
+if uploaded_folders:
+    with st.expander("📂 Previously Uploaded Folders", expanded=False):
+        for idx, folder in enumerate(uploaded_folders[:5], 1):  # Show last 5
+            col1, col2 = st.columns([3, 1])
+            with col1:
+                file_count = len(list_supported_files(str(folder)))
+                folder_name = folder.name
+                st.markdown(f"**{idx}. {folder_name}** ({file_count} supported files)")
+            with col2:
+                if st.button("📁 Use", key=f"use_folder_{idx}"):
+                    st.session_state["pending_folder_path"] = str(folder)
+                    st.rerun()
+
+st.markdown("---")
 
 # Folder path input (shared between both modes)
 folder_cols = st.columns([4, 1])
@@ -585,7 +781,7 @@ with folder_cols[0]:
     folder_path = st.text_input(
         "📁 Documents Folder Path",
         placeholder="./documents or C:\\my_docs",
-        help="Path to folder containing your PDFs, DOCX, TXT, images",
+        help="Path to folder containing your PDFs, DOCX, TXT, images. You can also select a folder above to auto-upload.",
         key="folder_path_input"
     )
 with folder_cols[1]:
@@ -595,6 +791,10 @@ with folder_cols[1]:
             # Defer setting the widget value until next run, before widget instantiation
             st.session_state["pending_folder_path"] = chosen
             st.rerun()
+
+# Clean up pending_folder_path after widget is created
+if "pending_folder_path" in st.session_state:
+    del st.session_state["pending_folder_path"]
 
 # Simplified UI Mode
 if st.session_state["ui_mode"] == "simplified":
